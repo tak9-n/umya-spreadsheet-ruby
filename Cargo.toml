@@ -1,0 +1,3 @@
+[workspace]
+members = ["./ext/umya_spreadsheet"]
+resolver = "2"

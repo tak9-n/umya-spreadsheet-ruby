@@ -1,0 +1,14 @@
+[package]
+name = "umya_spreadsheet"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+magnus = { version = "0.8.2" }
+umya-spreadsheet = "=3.1.1"
+imagesize = "0.14.0"

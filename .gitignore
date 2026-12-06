@@ -1,0 +1,8 @@
+/target/
+/pkg/
+/*.gem
+/lib/umya_spreadsheet/*.so
+/lib/umya_spreadsheet/*.bundle
+/lib/umya_spreadsheet/*.dll
+/lib/umya_spreadsheet/*.dylib
+/tmp/
