@@ -338,6 +338,80 @@ class UmyaSpreadsheetTest < Minitest::Test
     end
   end
 
+  def test_value_rows_returns_only_rows_with_values_and_converts_dates
+    book = UmyaSpreadsheet.new_file
+    s = book["Sheet1"]
+    s["A1"] = "name"
+    s["C1"] = 1.5
+    s["A3"] = 46113
+    s.style("A3").number_format.format_code = "yyyy/mm/dd"
+    s["B3"] = 46113.5
+    s.style("B3").number_format.format_code = "yyyy/mm/dd hh:mm"
+    s["C3"] = 46113
+    s.style("C3").number_format.format_code = "[Red]#,##0"
+    s.style("Z1000").background_color = "FFD9D9D9"
+    s.style("D3").background_color = "FFD9D9D9"
+
+    s2 = UmyaSpreadsheet.read_bytes(book.to_bytes)["Sheet1"]
+
+    assert_equal [[1, ["name", nil, 1.5]], [3, [46113, 46113.5, 46113]]], s2.value_rows
+    assert_equal [[1, ["name", nil, 1.5]], [3, [Date.new(2026, 4, 1), Time.utc(2026, 4, 1, 12, 0, 0), 46113]]],
+                 s2.value_rows(convert_dates: true)
+    assert_equal [], UmyaSpreadsheet.new_file["Sheet1"].value_rows
+  end
+
+  def test_malformed_file_raises_ruby_error_instead_of_panicking
+    bytes = File.binread(File.expand_path("fixtures/truncated_cell.xlsx", __dir__))
+
+    error = assert_raises(UmyaSpreadsheet::Error) { UmyaSpreadsheet.read_bytes(bytes) }
+    assert_match(/Failed to process the spreadsheet/, error.message)
+    assert_kind_of StandardError, error
+
+    lazy_book = UmyaSpreadsheet.lazy_read_bytes(bytes)
+    assert_raises(UmyaSpreadsheet::Error) { lazy_book["Sheet1"].value_rows }
+  end
+
+  def test_data_validations_add_read_and_change_sqref
+    book = UmyaSpreadsheet.new_file
+    book["Sheet1"].add_data_validation("C2:C100", type: :list, formula1: "list_unit")
+
+    s = UmyaSpreadsheet.read_bytes(book.to_bytes)["Sheet1"]
+    assert_equal [{ sqref: "C2:C100", type: "list", formula1: "list_unit", formula2: "", allow_blank: false }],
+                 s.data_validations
+
+    s.set_data_validation_sqref(0, "C2:C2000")
+    assert_equal ["C2:C2000"], s.data_validations.map { |v| v[:sqref] }
+    assert_raises(UmyaSpreadsheet::Error) { s.set_data_validation_sqref(1, "A1") }
+    assert_raises(UmyaSpreadsheet::Error) { s.add_data_validation("A1", type: :unknown, formula1: "x") }
+  end
+
+  def test_conditional_formattings_change_sqref
+    book = UmyaSpreadsheet.read(File.expand_path("fixtures/conditional_formatting.xlsx", __dir__))
+    assert_equal ["D2:E10"], book["Sheet1"].conditional_formattings.map { |f| f[:sqref] }
+
+    book["Sheet1"].set_conditional_formatting_sqref(0, "D2:E500")
+
+    reread = UmyaSpreadsheet.read_bytes(book.to_bytes)["Sheet1"]
+    assert_equal ["D2:E500"], reread.conditional_formattings.map { |f| f[:sqref] }
+    assert_raises(UmyaSpreadsheet::Error) { reread.set_conditional_formatting_sqref(1, "A1") }
+  end
+
+  def test_style_dup_is_detached_and_comparable
+    s = UmyaSpreadsheet.new_file["Sheet1"]
+    s.style("A1").background_color = "FFD9D9D9"
+    copied = s.style("A1").dup
+
+    assert_equal copied, s.style("A1")
+    refute_equal copied, s.style("B1")
+
+    s.style("A1").background_color = "FFFF0000"
+    assert_equal "FFD9D9D9", copied.background_color
+    refute_equal copied, s.style("A1")
+
+    s.set_style("B1", copied)
+    assert_equal copied, s.style("B1")
+  end
+
   def test_error_handling_no_panics
     book = UmyaSpreadsheet.new_file
     s = book["Sheet1"]

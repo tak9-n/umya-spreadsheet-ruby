@@ -59,17 +59,10 @@ impl SheetRef {
         ruby: &Ruby,
         f: impl FnOnce(&Worksheet) -> Result<R, Error>,
     ) -> Result<R, Error> {
-        let mut guard = lock_wb(ruby, &self.wb)?;
-        let idx = guard
-            .index_for_id(self.id)
-            .ok_or_else(|| umya_err(ruby, "Worksheet no longer exists in workbook"))?;
-        let sheet = guard
-            .wb
-            .sheet_mut(idx)
-            .map_err(|e| xlsx_err(ruby, e))?;
-        f(sheet)
+        self.with_sheet_mut(ruby, |sheet| f(sheet))
     }
 
+    // Lazily read sheets are deserialized inside sheet_mut, so panics from the reader can surface here too.
     pub fn with_sheet_mut<R>(
         &self,
         ruby: &Ruby,
@@ -79,11 +72,41 @@ impl SheetRef {
         let idx = guard
             .index_for_id(self.id)
             .ok_or_else(|| umya_err(ruby, "Worksheet no longer exists in workbook"))?;
-        let sheet = guard
-            .wb
-            .sheet_mut(idx)
-            .map_err(|e| xlsx_err(ruby, e))?;
-        f(sheet)
+        catch_panic(ruby, || {
+            let sheet = guard
+                .wb
+                .sheet_mut(idx)
+                .map_err(|e| xlsx_err(ruby, e))?;
+            f(sheet)
+        })
+    }
+}
+
+// Workbook::sheet_mut deserializes a lazily read sheet, which can panic on a malformed file.
+pub fn sheet_mut_checked<'a>(
+    ruby: &Ruby,
+    wb: &'a mut Workbook,
+    idx: usize,
+) -> Result<&'a mut Worksheet, Error> {
+    catch_panic(ruby, || wb.sheet_mut(idx).map_err(|e| xlsx_err(ruby, e)))
+}
+
+// Converts a panic raised inside umya-spreadsheet (e.g. on a malformed file) into UmyaSpreadsheet::Error
+// so that callers can rescue it as a StandardError instead of getting a fatal error.
+pub fn catch_panic<R>(ruby: &Ruby, f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(umya_err(
+                ruby,
+                format!("Failed to process the spreadsheet: {detail}"),
+            ))
+        }
     }
 }
 

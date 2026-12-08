@@ -125,7 +125,10 @@ impl RbWorkbook {
 
         let mut guard = lock_wb(ruby, &rb_self.handle)?;
         // Ensure active sheet is deserialized before CsvWriter accesses active_sheet().
-        let _ = guard.wb.active_sheet_mut();
+        crate::state::catch_panic(ruby, || {
+            let _ = guard.wb.active_sheet_mut();
+            Ok(())
+        })?;
 
         let p = Path::new(&path);
         let mut cursor = Cursor::new(Vec::new());
@@ -166,7 +169,7 @@ impl RbWorkbook {
     fn sheet(ruby: &Ruby, rb_self: &Self, selector: Value) -> Result<RbWorksheet, Error> {
         let mut guard = lock_wb(ruby, &rb_self.handle)?;
         let idx = parse_sheet_index(ruby, &guard, selector)?;
-        let _ = guard.wb.sheet_mut(idx).map_err(|e| xlsx_err(ruby, e))?;
+        crate::state::sheet_mut_checked(ruby, &mut guard.wb, idx)?;
         let id = guard
             .id_for_index(idx)
             .ok_or_else(|| umya_err(ruby, "Internal sheet ID mismatch"))?;
@@ -182,7 +185,7 @@ impl RbWorkbook {
         if idx >= guard.wb.sheet_count() {
             return Err(umya_err(ruby, "Active sheet index out of range"));
         }
-        let _ = guard.wb.sheet_mut(idx).map_err(|e| xlsx_err(ruby, e))?;
+        crate::state::sheet_mut_checked(ruby, &mut guard.wb, idx)?;
         let id = guard
             .id_for_index(idx)
             .ok_or_else(|| umya_err(ruby, "Internal sheet ID mismatch"))?;
@@ -227,11 +230,7 @@ impl RbWorkbook {
     ) -> Result<RbWorksheet, Error> {
         let mut guard = lock_wb(ruby, &rb_self.handle)?;
         let idx = parse_sheet_index(ruby, &guard, source)?;
-        let mut cloned = guard
-            .wb
-            .sheet_mut(idx)
-            .map_err(|e| xlsx_err(ruby, e))?
-            .clone();
+        let mut cloned = crate::state::sheet_mut_checked(ruby, &mut guard.wb, idx)?.clone();
         cloned.set_name(new_name);
         guard
             .wb
@@ -272,14 +271,18 @@ impl RbWorkbook {
     fn read_sheet(ruby: &Ruby, rb_self: &Self, selector: Value) -> Result<(), Error> {
         let mut guard = lock_wb(ruby, &rb_self.handle)?;
         let idx = parse_sheet_index(ruby, &guard, selector)?;
-        guard.wb.read_sheet(idx);
-        Ok(())
+        crate::state::catch_panic(ruby, || {
+            guard.wb.read_sheet(idx);
+            Ok(())
+        })
     }
 
     fn read_sheet_collection(ruby: &Ruby, rb_self: &Self) -> Result<(), Error> {
         let mut guard = lock_wb(ruby, &rb_self.handle)?;
-        guard.wb.read_sheet_collection();
-        Ok(())
+        crate::state::catch_panic(ruby, || {
+            guard.wb.read_sheet_collection();
+            Ok(())
+        })
     }
 
     fn insert_new_row(ruby: &Ruby, rb_self: &Self, args: &[Value]) -> Result<(), Error> {
@@ -387,7 +390,7 @@ impl RbWorkbook {
         }
         let count = guard.wb.sheet_count();
         for idx in 0..count {
-            let sheet = guard.wb.sheet_mut(idx).map_err(|e| xlsx_err(ruby, e))?;
+            let sheet = crate::state::sheet_mut_checked(ruby, &mut guard.wb, idx)?;
             for dn in sheet.defined_names() {
                 arr.push(defined_name_to_hash(ruby, dn)?)?;
             }

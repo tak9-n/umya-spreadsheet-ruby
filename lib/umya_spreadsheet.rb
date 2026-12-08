@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "date"
 require_relative "umya_spreadsheet/version"
 require "umya_spreadsheet/umya_spreadsheet"
 
@@ -51,6 +52,21 @@ module UmyaSpreadsheet
         self[start_col + idx, target_row] = val
       end
       target_row
+    end
+
+    # Returns typed cell values of the rows that have at least one value, in a single native call:
+    #   [[row_number, [value_of_A, value_of_B, ...]], ...]
+    # Rows are 1-based and sorted. Each values array ends at the last column with a value and
+    # empty cells are nil, so formatting-only cells do not make the result larger.
+    # With +convert_dates: true+, numeric cells formatted as dates are returned as Date
+    # (or Time in UTC when they have a time part).
+    def value_rows(convert_dates: false)
+      native_value_rows(convert_dates)
+    end
+
+    # Adds a data validation (e.g. a dropdown list) to +sqref+ ("A2:A100", space separated for multiple ranges).
+    def add_data_validation(sqref, type:, formula1:, allow_blank: false)
+      native_add_data_validation(sqref.to_s, type.to_s, formula1.to_s, allow_blank)
     end
 
     # Iterates over rows 1..highest_row yielding arrays of typed cell values.

@@ -1,14 +1,19 @@
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 use magnus::{
-    method, prelude::*, scan_args::scan_args, Error, RArray, RModule, RString, Ruby, TryConvert,
-    Value,
+    method, prelude::*, scan_args::scan_args, Error, RArray, RClass, RModule, RString, Ruby,
+    TryConvert, Value,
 };
 use umya_spreadsheet::{
     helper::coordinate::coordinate_from_index,
+    helper::date::excel_to_date_time_jiff_checked,
+    helper::number_format::get_date_time_regex,
     structs::drawing::spreadsheet::MarkerType,
-    Comment, Image, Pane, PaneStateValues, PaneValues, SheetView, Table,
+    structs::EnumTrait,
+    CellRawValue, Comment, DataValidation, DataValidationValues, DataValidations, Image, Pane,
+    PaneStateValues, PaneValues, SheetView, Table,
 };
 
 use crate::cell::RbCell;
@@ -783,6 +788,152 @@ impl RbWorksheet {
         })
     }
 
+    // Returns [[row_number, [value_of_col1, value_of_col2, ...]], ...] only for rows that have a value.
+    // Each row array ends at the last column with a value, and empty cells (including style-only cells) are nil,
+    // so a sheet with formatting far below its data does not allocate a huge grid.
+    fn value_rows(ruby: &Ruby, rb_self: &Self, convert_dates: bool) -> Result<RArray, Error> {
+        let date1904 = {
+            let guard = crate::state::lock_wb(ruby, &rb_self.sheet.wb)?;
+            guard.wb.date1904()
+        };
+        rb_self.sheet.with_sheet(ruby, |ws| {
+            let cells: Vec<&umya_spreadsheet::Cell> = ws
+                .cells_sorted()
+                .into_iter()
+                .filter(|cell| {
+                    !matches!(cell.raw_value(), CellRawValue::Empty)
+                        && cell.coordinate().col_num() >= 1
+                        && cell.coordinate().row_num() >= 1
+                })
+                .collect();
+
+            let rows = ruby.ary_new();
+            let mut index = 0;
+            while index < cells.len() {
+                let row_num = cells[index].coordinate().row_num();
+                let row_end = cells[index..]
+                    .iter()
+                    .position(|cell| cell.coordinate().row_num() != row_num)
+                    .map_or(cells.len(), |offset| index + offset);
+                let row_cells = &cells[index..row_end];
+                let last_col = row_cells
+                    .iter()
+                    .map(|cell| cell.coordinate().col_num())
+                    .max()
+                    .unwrap_or(0);
+
+                let values = ruby.ary_new_capa(last_col as usize);
+                for _ in 0..last_col {
+                    values.push(ruby.qnil())?;
+                }
+                for cell in row_cells {
+                    let value = if convert_dates {
+                        cell_to_ruby_value_with_date(ruby, cell, date1904)?
+                    } else {
+                        cell_to_ruby_value(ruby, cell)?
+                    };
+                    values.store((cell.coordinate().col_num() - 1) as isize, value)?;
+                }
+                rows.push((row_num, values))?;
+                index = row_end;
+            }
+            Ok(rows)
+        })
+    }
+
+    fn data_validations(ruby: &Ruby, rb_self: &Self) -> Result<RArray, Error> {
+        rb_self.sheet.with_sheet(ruby, |ws| {
+            let arr = ruby.ary_new();
+            if let Some(validations) = ws.data_validations() {
+                for validation in validations.data_validation_list() {
+                    let h = ruby.hash_new();
+                    h.aset(ruby.to_symbol("sqref"), validation.sequence_of_references().get_sqref())?;
+                    h.aset(ruby.to_symbol("type"), validation.get_type().value_string())?;
+                    h.aset(ruby.to_symbol("formula1"), validation.formula1())?;
+                    h.aset(ruby.to_symbol("formula2"), validation.formula2())?;
+                    h.aset(ruby.to_symbol("allow_blank"), validation.allow_blank())?;
+                    arr.push(h)?;
+                }
+            }
+            Ok(arr)
+        })
+    }
+
+    fn add_data_validation(
+        ruby: &Ruby,
+        rb_self: &Self,
+        sqref: String,
+        validation_type: String,
+        formula1: String,
+        allow_blank: bool,
+    ) -> Result<(), Error> {
+        let parsed_type = DataValidationValues::from_str(&validation_type)
+            .map_err(|_| umya_err(ruby, format!("Unknown data validation type: {validation_type:?}")))?;
+        let mut validation = DataValidation::default();
+        validation.set_type(parsed_type);
+        validation.set_formula1(formula1);
+        validation.set_allow_blank(allow_blank);
+        validation.sequence_of_references_mut().set_sqref(sqref);
+        rb_self.sheet.with_sheet_mut(ruby, |ws| {
+            if ws.data_validations().is_none() {
+                ws.set_data_validations(DataValidations::default());
+            }
+            ws.data_validations_mut()
+                .ok_or_else(|| umya_err(ruby, "Failed to initialize data validations"))?
+                .add_data_validation_list(validation);
+            Ok(())
+        })
+    }
+
+    fn set_data_validation_sqref(
+        ruby: &Ruby,
+        rb_self: &Self,
+        index: usize,
+        sqref: String,
+    ) -> Result<(), Error> {
+        rb_self.sheet.with_sheet_mut(ruby, |ws| {
+            let validation = ws
+                .data_validations_mut()
+                .and_then(|v| v.data_validation_list_mut().get_mut(index))
+                .ok_or_else(|| umya_err(ruby, format!("Data validation not found at index {index}")))?;
+            let references = validation.sequence_of_references_mut();
+            references.remove_range_collection();
+            references.set_sqref(sqref);
+            Ok(())
+        })
+    }
+
+    fn conditional_formattings(ruby: &Ruby, rb_self: &Self) -> Result<RArray, Error> {
+        rb_self.sheet.with_sheet(ruby, |ws| {
+            let arr = ruby.ary_new();
+            for formatting in ws.conditional_formatting_collection() {
+                let h = ruby.hash_new();
+                h.aset(ruby.to_symbol("sqref"), formatting.sequence_of_references().get_sqref())?;
+                arr.push(h)?;
+            }
+            Ok(arr)
+        })
+    }
+
+    fn set_conditional_formatting_sqref(
+        ruby: &Ruby,
+        rb_self: &Self,
+        index: usize,
+        sqref: String,
+    ) -> Result<(), Error> {
+        rb_self.sheet.with_sheet_mut(ruby, |ws| {
+            let mut formattings = ws.conditional_formatting_collection().to_vec();
+            let formatting = formattings.get_mut(index).ok_or_else(|| {
+                umya_err(ruby, format!("Conditional formatting not found at index {index}"))
+            })?;
+            let references = formatting.sequence_of_references_mut();
+            references.remove_range_collection();
+            references.set_sqref(sqref);
+            ws.set_conditional_formatting_collection(formattings);
+            Ok(())
+        })
+    }
+
     fn add_table(ruby: &Ruby, rb_self: &Self, args: &[Value]) -> Result<(), Error> {
         let scanned = scan_args::<(String, String), (Option<String>,), (), (), (), ()>(args)?;
         let (name, range) = scanned.required;
@@ -856,6 +1007,80 @@ impl RbWorksheet {
         let name = Self::name(ruby, rb_self).unwrap_or_else(|_| "<removed>".to_string());
         Ok(format!("#<UmyaSpreadsheet::Worksheet {name:?}>"))
     }
+}
+
+// Serial number of 9999-12-31, the last date Excel supports.
+const MAX_EXCEL_DATE_SERIAL: f64 = 2_958_466.0;
+// Days between the 1900 and 1904 date systems.
+const DATE1904_OFFSET_DAYS: f64 = 1462.0;
+
+fn cell_to_ruby_value_with_date(
+    ruby: &Ruby,
+    cell: &umya_spreadsheet::Cell,
+    date1904: bool,
+) -> Result<Value, Error> {
+    if let CellRawValue::Numeric(serial) = cell.raw_value() {
+        if is_date_format(cell) {
+            if let Some(value) = excel_serial_to_ruby(ruby, *serial, date1904)? {
+                return Ok(value);
+            }
+        }
+    }
+    cell_to_ruby_value(ruby, cell)
+}
+
+fn is_date_format(cell: &umya_spreadsheet::Cell) -> bool {
+    let Some(numbering_format) = cell.style().number_format() else {
+        return false;
+    };
+    let code = numbering_format.format_code();
+    if code.eq_ignore_ascii_case("general") {
+        return false;
+    }
+    // Drop bracketed sections such as [Red] or [$-409] so their letters are not taken as date tokens.
+    // Elapsed-time formats like [h]:mm are still detected by the remaining ":mm".
+    let mut without_brackets = String::with_capacity(code.len());
+    let mut depth = 0;
+    for ch in code.chars() {
+        match ch {
+            '[' => depth += 1,
+            ']' if depth > 0 => depth -= 1,
+            _ if depth == 0 => without_brackets.push(ch),
+            _ => {}
+        }
+    }
+    get_date_time_regex()
+        .is_match(&without_brackets)
+        .unwrap_or(false)
+}
+
+fn excel_serial_to_ruby(ruby: &Ruby, serial: f64, date1904: bool) -> Result<Option<Value>, Error> {
+    let serial = if date1904 { serial + DATE1904_OFFSET_DAYS } else { serial };
+    if !serial.is_finite() || serial < 0.0 || serial >= MAX_EXCEL_DATE_SERIAL {
+        return Ok(None);
+    }
+    let Ok(date_time) = excel_to_date_time_jiff_checked(serial) else {
+        return Ok(None);
+    };
+    let (year, month, day) = (
+        i32::from(date_time.year()),
+        i32::from(date_time.month()),
+        i32::from(date_time.day()),
+    );
+    let (hour, minute, second) = (
+        i32::from(date_time.hour()),
+        i32::from(date_time.minute()),
+        i32::from(date_time.second()),
+    );
+    if hour == 0 && minute == 0 && second == 0 {
+        let date_class: RClass = ruby.class_object().const_get("Date")?;
+        return Ok(Some(date_class.funcall("new", (year, month, day))?));
+    }
+    let time_class: RClass = ruby.class_object().const_get("Time")?;
+    Ok(Some(time_class.funcall(
+        "utc",
+        (year, month, day, hour, minute, second),
+    )?))
 }
 
 pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
@@ -959,6 +1184,24 @@ pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     cls.define_method("page_margins", method!(RbWorksheet::page_margins, 0))?;
     cls.define_method("add_defined_name", method!(RbWorksheet::add_defined_name, 2))?;
     cls.define_method("defined_names", method!(RbWorksheet::defined_names, 0))?;
+    cls.define_method("native_value_rows", method!(RbWorksheet::value_rows, 1))?;
+    cls.define_method("data_validations", method!(RbWorksheet::data_validations, 0))?;
+    cls.define_method(
+        "native_add_data_validation",
+        method!(RbWorksheet::add_data_validation, 4),
+    )?;
+    cls.define_method(
+        "set_data_validation_sqref",
+        method!(RbWorksheet::set_data_validation_sqref, 2),
+    )?;
+    cls.define_method(
+        "conditional_formattings",
+        method!(RbWorksheet::conditional_formattings, 0),
+    )?;
+    cls.define_method(
+        "set_conditional_formatting_sqref",
+        method!(RbWorksheet::set_conditional_formatting_sqref, 2),
+    )?;
     cls.define_method("add_table", method!(RbWorksheet::add_table, -1))?;
     cls.define_method("tables", method!(RbWorksheet::tables, 0))?;
     cls.define_method("protected?", method!(RbWorksheet::protected, 0))?;

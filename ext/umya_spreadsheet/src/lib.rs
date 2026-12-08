@@ -16,7 +16,7 @@ use umya_spreadsheet::helper::coordinate::{
 };
 use umya_spreadsheet::{reader, writer};
 
-use crate::state::{cell_to_ruby_value, parse_coord_value, umya_err, xlsx_err};
+use crate::state::{catch_panic, cell_to_ruby_value, parse_coord_value, umya_err, xlsx_err};
 use crate::workbook::RbWorkbook;
 
 fn new_file() -> RbWorkbook {
@@ -28,24 +28,32 @@ fn new_file_empty_worksheet() -> RbWorkbook {
 }
 
 fn read(ruby: &Ruby, path: String) -> Result<RbWorkbook, Error> {
-    let wb = reader::xlsx::read(Path::new(&path)).map_err(|e| xlsx_err(ruby, e))?;
+    let wb = catch_panic(ruby, || {
+        reader::xlsx::read(Path::new(&path)).map_err(|e| xlsx_err(ruby, e))
+    })?;
     Ok(RbWorkbook::from_workbook(wb))
 }
 
 fn lazy_read(ruby: &Ruby, path: String) -> Result<RbWorkbook, Error> {
-    let wb = reader::xlsx::lazy_read(Path::new(&path)).map_err(|e| xlsx_err(ruby, e))?;
+    let wb = catch_panic(ruby, || {
+        reader::xlsx::lazy_read(Path::new(&path)).map_err(|e| xlsx_err(ruby, e))
+    })?;
     Ok(RbWorkbook::from_workbook(wb))
 }
 
 fn read_bytes(ruby: &Ruby, bytes: RString) -> Result<RbWorkbook, Error> {
     let data = unsafe { bytes.as_slice() }.to_vec();
-    let wb = reader::xlsx::read_reader(Cursor::new(data), true).map_err(|e| xlsx_err(ruby, e))?;
+    let wb = catch_panic(ruby, || {
+        reader::xlsx::read_reader(Cursor::new(data), true).map_err(|e| xlsx_err(ruby, e))
+    })?;
     Ok(RbWorkbook::from_workbook(wb))
 }
 
 fn lazy_read_bytes(ruby: &Ruby, bytes: RString) -> Result<RbWorkbook, Error> {
     let data = unsafe { bytes.as_slice() }.to_vec();
-    let wb = reader::xlsx::read_reader(Cursor::new(data), false).map_err(|e| xlsx_err(ruby, e))?;
+    let wb = catch_panic(ruby, || {
+        reader::xlsx::read_reader(Cursor::new(data), false).map_err(|e| xlsx_err(ruby, e))
+    })?;
     Ok(RbWorkbook::from_workbook(wb))
 }
 
@@ -58,7 +66,7 @@ fn read_sheet_by_name_stream(
     let collected: RArray = ruby.ary_new();
     let mut callback_err: Option<Error> = None;
 
-    let res = reader::xlsx::read_sheet_by_name_stream(Path::new(&path), &sheet_name, |cell| {
+    let res = catch_panic(ruby, || Ok(reader::xlsx::read_sheet_by_name_stream(Path::new(&path), &sheet_name, |cell| {
         if callback_err.is_some() {
             return;
         }
@@ -90,7 +98,7 @@ fn read_sheet_by_name_stream(
             }
             Err(e) => callback_err = Some(e),
         }
-    });
+    })))?;
 
     if let Some(e) = callback_err {
         return Err(e);

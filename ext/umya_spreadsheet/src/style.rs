@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use magnus::{function, method, prelude::*, Error, RModule, Ruby, Value};
+use magnus::{function, method, prelude::*, Error, RModule, Ruby, TryConvert, Value};
 use umya_spreadsheet::{
     helper::number_format::to_formatted_string, Color, Fill, PatternFill, Style,
 };
@@ -56,6 +56,21 @@ impl RbStyle {
         RbNumberingFormat {
             owner: self.owner.clone(),
         }
+    }
+
+    fn detached_copy(ruby: &Ruby, rb_self: &Self) -> Result<Self, Error> {
+        let cloned = rb_self.owner.clone_style(ruby)?;
+        Ok(Self::from_owner(StyleOwner::Owned(Arc::new(Mutex::new(
+            cloned,
+        )))))
+    }
+
+    fn equal(ruby: &Ruby, rb_self: &Self, other: Value) -> Result<bool, Error> {
+        let Ok(other) = <&RbStyle>::try_convert(other) else {
+            return Ok(false);
+        };
+        let other_style = other.owner.clone_style(ruby)?;
+        rb_self.owner.with_style(ruby, |s| Ok(*s == other_style))
     }
 
     fn background_color(ruby: &Ruby, rb_self: &Self) -> Result<Option<String>, Error> {
@@ -619,6 +634,9 @@ impl RbNumberingFormat {
 pub fn define(ruby: &Ruby, module: &RModule) -> Result<(), Error> {
     let style_class = module.define_class("Style", ruby.class_object())?;
     style_class.define_singleton_method("new", function!(RbStyle::new, 0))?;
+    style_class.define_method("dup", method!(RbStyle::detached_copy, 0))?;
+    style_class.define_method("clone", method!(RbStyle::detached_copy, 0))?;
+    style_class.define_method("==", method!(RbStyle::equal, 1))?;
     style_class.define_method("font", method!(RbStyle::font, 0))?;
     style_class.define_method("fill", method!(RbStyle::fill, 0))?;
     style_class.define_method("borders", method!(RbStyle::borders, 0))?;
